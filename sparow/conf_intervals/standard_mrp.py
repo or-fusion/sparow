@@ -2,6 +2,43 @@ import numpy as np
 from scipy import stats
 
 
+def mrp_stats_from_values(replication_values, alpha):
+    """
+    Compute the MRP point estimate and one-sided t confidence interval from
+    replication-level gap values. Returns a dict of the statistics.
+
+    Split out of StandardMRP.run so that a caller which already holds the
+    values (e.g. the first m values of a longer run on the same batches)
+    gets exactly the same statistics without re-solving anything.
+
+    The values must already be clamped at zero, as StandardMRP.run does.
+    """
+    F = np.array(replication_values, dtype=float)
+    m = len(F)
+
+    if m < 2:
+        raise ValueError("MRP requires m >= 2 to estimate sample variance.")
+
+    point_estimate = float(np.mean(F))
+    sample_variance = float(np.var(F, ddof=1))
+    sample_std = float(np.std(F, ddof=1))
+
+    t_statistic = float(stats.t.ppf(1.0 - alpha, m - 1))
+    standard_error = float(sample_std / np.sqrt(m))
+    half_width = float(t_statistic * standard_error)
+
+    return {
+        "point_estimate": point_estimate,
+        "sample_variance": sample_variance,
+        "sample_std": sample_std,
+        "t_statistic": t_statistic,
+        "half_width": half_width,
+        "ci_lower": 0.0,  # we know the optimality gap is non-negative
+        "ci_upper": point_estimate + half_width,
+        "replication_values": F,
+    }
+
+
 class StandardMRP:
     """
     Standard Multiple Replications Procedure for estimating the upper bound on
@@ -85,28 +122,9 @@ class StandardMRP:
             if opts.verbose:
                 print(f"Gap estimate for replication {rep_id + 1}: F_nk = {F_nk}")
 
-        F = np.array(replication_values, dtype=float)
-
-        point_estimate = float(np.mean(F))
-        sample_variance = float(np.var(F, ddof=1))
-        sample_std = float(np.std(F, ddof=1))
-
-        t_statistic = float(stats.t.ppf(1.0 - opts.alpha, opts.m - 1))
-        standard_error = float(sample_std / np.sqrt(opts.m))
-        half_width = float(t_statistic * standard_error)
-
-        ci_lower = 0.0  # we know the optimality gap is non-negative
-        ci_upper = point_estimate + half_width
-
+        # one shared formula, so statistics rebuilt from saved values match a full run
         return {
-            "point_estimate": point_estimate,
-            "sample_variance": sample_variance,
-            "sample_std": sample_std,
-            "t_statistic": t_statistic,
-            "half_width": half_width,
-            "ci_lower": ci_lower,
-            "ci_upper": ci_upper,
-            "replication_values": F,
+            **mrp_stats_from_values(replication_values, opts.alpha),
             "sampled_indices_by_replication": sampled_population_indices_by_replication,
             "n": opts.n,
             "m": opts.m,
