@@ -298,7 +298,10 @@ class SPModelWrapperforUQ:
                 f"xhat is missing required first-stage variable(s): {missing}"
             )
 
-        return [xhat[name] for name in self._first_stage_variable_order]
+        # sp.evaluate fixes x[i] into the i-th first-stage variable, numbered in sorted-name order
+        # this line always returns xhat's values sorted alphabetically by variable name,
+        # irrespective of the order in which the user originally declared them
+        return [xhat[name] for name in sorted(self._first_stage_variable_order)]
 
     def evaluate_first_stage_solution(
         self,
