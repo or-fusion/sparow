@@ -12,7 +12,7 @@ class UQOptions:
     m: int  # number of paired replications (HF and LF both evaluated, or just HF in case of single fidelity)
     M: Optional[int] = None  # Additional LF-only replications for multifidelity UQ
     alpha: float = 0.05  # confidence level is 1 - alpha
-    seed: int = 12345  # base random seed for entire MRP algorithm run
+    seed: int = 12345  # NOTE: not used for sampling; only copied into results["seed"]. Batches come from the model's ScenarioSampler seed.
     with_replacement: bool = (
         True  # bootstrap sampling from finite set of population scenarios
     )
