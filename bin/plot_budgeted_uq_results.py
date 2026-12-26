@@ -560,12 +560,20 @@ for n, sub in df.groupby("n"):
         color=COLOR_HF_BUDGET,
         label="Average HF-only same-budget elapsed time",
     )
+    # newer runs reuse HF same-budget's solves for paired-only, so its time is
+    # estimated; older CSVs have the measured column under the old name
+    if "avg_parallel_estimated_elapsed_hf_paired_only_seconds" in sub.columns:
+        hf_paired_time_column = "avg_parallel_estimated_elapsed_hf_paired_only_seconds"
+        hf_paired_time_label = "Average HF-only paired-only elapsed time (estimated)"
+    else:
+        hf_paired_time_column = "avg_elapsed_hf_paired_only_seconds"
+        hf_paired_time_label = "Average HF-only paired-only elapsed time"
     ax.plot(
         sub["budget"],
-        sub["avg_elapsed_hf_paired_only_seconds"],
+        sub[hf_paired_time_column],
         marker="^",
         color=COLOR_HF_PAIRED,
-        label="Average HF-only paired-only elapsed time",
+        label=hf_paired_time_label,
     )
     apply_grid(ax)
     finalize_standard_plot(
