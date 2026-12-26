@@ -7,24 +7,36 @@ For each requested scenario-batch size n and each total budget B:
 
 1. Load or generate one candidate first-stage solution, xhat.
 2. Optionally compute the true finite-population optimality gap once as a benchmark.
-3. Build a PyApprox multifidelity problem from the problem module's get_model_ensemble_for_uq(...) factory.
-4. Run a pilot study to estimate:
-   - HF/LF model costs (wall-clock time),
+3. Run one pilot study per n, on N_pilot shared scenario batches, to estimate:
+   - HF/LF model costs (mean wall-clock seconds of the pilot's own solves),
    - covariance / correlation between the HF and LF replication-level outputs.
-5. Use PyApprox to recommend the total HF and LF sample counts under the requested budget.
-6. Translate the PyApprox allocation into ACV-MRP counts:
+   The pilot and true gap can be saved in --pilot-dir and reused by later runs.
+4. Use PyApprox to recommend the total HF and LF sample counts under the requested budget.
+5. Translate the PyApprox allocation into ACV-MRP counts:
        m = number of paired HF/LF replications
        M = number of additional LF-only replications
-7. Run, for each macro-replication:
+6. Run, for each macro-replication (all three estimators share the macro-rep's scenario batches):
    - ACV-MRP using (m, M),
    - HF-only same-total-budget baseline,
-   - HF-only paired-only baseline using the same paired count m.
-8. Aggregate the resulting macro-replication outputs into a summary CSV.
+   - HF-only paired-only baseline using the same paired count m. Its batches are the
+     first m of HF same-budget's, so its statistics reuse those values without re-solving.
+7. Aggregate the resulting macro-replication outputs into a summary CSV, and compare
+   the pilot's estimates with values pooled from all macro-reps (posthoc_pilot_check.csv).
+
+Parallel runs
+-------------
+With --workers K, the pilot solves, the true gap and the macro-replications run in a
+pool of K processes; one macro-replication is one task. Results do not depend on K,
+because every macro-replication draws its batches from its own seed.
+Use --macro-rep-start to run more macro-replications later, and
+merge_budgeted_runs.py to combine the runs.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import logging
 import math
 import time
 from collections import defaultdict
@@ -57,7 +69,20 @@ from sparow.conf_intervals.pyapprox_helpers import (
     run_pyapprox_pilot,
     allocate_pyapprox_budget,
     hf_replications_for_same_budget,
+    draw_pilot_batches,
+    evaluate_pilot_batch,
+    build_pilot_record,
+    pilot_info_from_dict,
+    machine_info,
+    save_json_record,
+    load_json_record,
+    posthoc_pilot_check,
 )
+from sparow.conf_intervals.standard_mrp import mrp_stats_from_values
+
+# build_macro_seed's 1000 * budget_idx term collides with macro-rep ids from 1000 on,
+# so --macro-rep-start + --macro-replications must stay at or below this
+MAX_MACRO_REP_END = 999
 
 # =============================================================================
 # CLI parsing and related helpers
@@ -93,6 +118,24 @@ def parse_args():
     parser.add_argument("--main-seed", type=int, default=54321)
 
     parser.add_argument("--macro-replications", type=int, default=10)
+    parser.add_argument(
+        "--macro-rep-start",
+        type=int,
+        default=0,
+        help="First macro-replication id; runs ids S..S+R-1, so a later run can add more macro-reps.",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of worker processes; one macro-replication per task.",
+    )
+    parser.add_argument(
+        "--pilot-dir",
+        type=str,
+        default=None,
+        help="Folder for pilot_n{n}.json and true_gap.json: reused if they match, else computed and saved. Default: the run folder.",
+    )
     parser.add_argument("--n-values", type=str, required=True)
     parser.add_argument("--budget-values", type=str, required=True)
     parser.add_argument("--n-pilot", type=int, default=10)
@@ -195,8 +238,12 @@ def run_one_macrorep(
       1. gets the PyApprox-recommended multifidelity allocation,
       2. gets the same-budget HF-only allocation,
       3. runs ACV-MRP,
-      4. runs two HF-only baselines,
+      4. runs the HF-only same-budget baseline, and gets the HF-only paired-only
+         baseline from its first m values (same batches, so no re-solve),
       5. records the resulting estimators, intervals, diagnostics, and timings.
+
+    Self-contained (its own ensemble and seed), so macro-reps can run in any
+    order or process and give the same row.
     """
     verbose = args.verbose
 
@@ -229,6 +276,7 @@ def run_one_macrorep(
     if not alloc["allocation_feasible"]:
         return {
             "allocation_feasible": False,
+            "lf_model_type": lf_model_type,
             "n": n,
             "budget": budget,
             "budget_index": budget_idx,
@@ -264,6 +312,7 @@ def run_one_macrorep(
     if m_paired < 2 or hf_same_budget_m < 2 or hf_paired_only_m < 2:
         return {
             "allocation_feasible": False,
+            "lf_model_type": lf_model_type,
             "n": n,
             "budget": budget,
             "budget_index": budget_idx,
@@ -278,6 +327,7 @@ def run_one_macrorep(
 
     row = {
         "allocation_feasible": True,
+        "lf_model_type": lf_model_type,
         "n": n,
         "budget": float(budget),
         "budget_index": int(budget_idx),
@@ -290,6 +340,7 @@ def run_one_macrorep(
         "pilot_rho_hat": float(pilot_info["rho_hat_pilot"]),
         "predicted_pyapprox_std": float(alloc["predicted_pyapprox_std"]),
         "predicted_pyapprox_var": float(alloc["predicted_pyapprox_var"]),
+        "hf_budget_predicted_std": float(hf_budget_alloc["hf_predicted_mc_std"]),
         "pyapprox_hf_total": int(alloc["pyapprox_hf_total"]),
         "pyapprox_lf_total": int(alloc["pyapprox_lf_total"]),
         "m_paired": int(m_paired),
@@ -314,6 +365,7 @@ def run_one_macrorep(
 
     # This is the multifidelity estimator under the PyApprox-recommended
     # budget split between HF and LF evaluations.
+    # NOTE: seed= below is not used for sampling (only copied into results["seed"], which isn't saved). ACV and both HF baselines draw from this macro-rep's sampler (macro_seed), so batch k is shared.
     acv_results = run_acvmrp(
         ensemble=ensemble,
         xhat=xhat,
@@ -363,33 +415,32 @@ def run_one_macrorep(
     # ---------------------------
     # HF-only paired-only
     # ---------------------------
-    hf_paired_start = time.time()
+    # This baseline isolates the value of the LF computation by comparing ACVMRP
+    # against an HF-only run that uses only the same paired HF count m.
     log(
         (
-            f"Running HF-only paired-count baseline for macro-rep {macro_rep + 1}, "
-            f"n={n}, paired m={hf_paired_only_m}"
+            f"HF-only paired-count baseline for macro-rep {macro_rep + 1}, n={n}, "
+            f"paired m={hf_paired_only_m}: reusing the first {hf_paired_only_m} of "
+            f"{hf_same_budget_m} HF same-budget replications (no re-solve)"
         ),
         t0=t0,
         verbose=verbose,
     )
 
-    # This baseline isolates the value of the LF computation by comparing ACVMRP
-    # against an HF-only run that uses only the same paired HF count m.
-    hf_paired_results = run_standard_mrp(
-        model=hf_model,
-        xhat=xhat,
-        n=n,
-        m=hf_paired_only_m,
-        alpha=alpha,
-        # specific seed for this macro-replication,
-        # so same stream of scenario batches is sampled across ACVMRP and both HF-only baselines
-        seed=macro_seed,
-        with_replacement=main_with_replacement,
-        solver_name=args.solver_name,
-        solver_options=parse_solver_options(args.solver_options),
-        verbose=False,
+    # with a shared pilot, ACV's m HF solves fit in the budget, so m <= m_HF;
+    # checked because [:m] would otherwise silently return fewer than m values
+    if hf_paired_only_m > hf_same_budget_m:
+        raise RuntimeError(
+            f"Paired count m={hf_paired_only_m} exceeds HF same-budget m_HF={hf_same_budget_m}; "
+            "cannot reuse HF same-budget values for the paired-only baseline."
+        )
+
+    # HF batches 0..m-1 = HF same-budget's first m; reuse their values, no re-solve
+    hf_paired_results = mrp_stats_from_values(
+        hf_budget_results["replication_values"][:hf_paired_only_m], alpha
     )
-    hf_paired_elapsed = time.time() - hf_paired_start
+    # time those m solves took inside HF same-budget (estimated: only its total is measured)
+    hf_paired_elapsed = hf_budget_elapsed * hf_paired_only_m / hf_same_budget_m
 
     # Store ACVMRP outputs
     row.update(
@@ -415,6 +466,10 @@ def run_one_macrorep(
             ),
         }
     )
+    # ACV's raw paired gaps, in rep order 0..m-1; pooled later by posthoc_pilot_check.
+    # .tolist(): str(ndarray) drops commas and truncates long arrays
+    row["acv_F_values"] = acv_results["F_values"].tolist()
+    row["acv_G_paired_values"] = acv_results["G_paired_values"].tolist()
 
     # Store HF same-budget outputs
     row.update(
@@ -497,10 +552,14 @@ def run_one_macrorep(
     # Keep per-method timings for profiling.
     row["elapsed_acv_seconds"] = float(acv_elapsed)
     row["elapsed_hf_budget_seconds"] = float(hf_budget_elapsed)
-    row["elapsed_hf_paired_only_seconds"] = float(hf_paired_elapsed)
-    row["elapsed_total_macrorep_seconds"] = float(
-        acv_elapsed + hf_budget_elapsed + hf_paired_elapsed
-    )
+    row["parallel_estimated_elapsed_hf_paired_only_seconds"] = float(hf_paired_elapsed)
+    # measured time actually spent: HF paired-only solves nothing of its own
+    row["elapsed_total_macrorep_seconds"] = float(acv_elapsed + hf_budget_elapsed)
+
+    # Share of the budget each estimator actually used; far from 1 means the
+    # pilot's cost estimates were off
+    row["acv_spend_ratio"] = float(acv_elapsed / budget)
+    row["hf_budget_spend_ratio"] = float(hf_budget_elapsed / budget)
 
     return row
 
@@ -545,6 +604,7 @@ def summarize_macrorep_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         grouped.items(), key=lambda x: (x[0][0], x[0][1])
     ):
         out = {
+            "lf_model_type": subrows[0]["lf_model_type"],
             "n": int(n),
             "budget": float(budget),
             "R": int(len(subrows)),
@@ -703,16 +763,165 @@ def summarize_macrorep_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out["avg_elapsed_hf_budget_seconds"] = mean_or_nan(
             [r["elapsed_hf_budget_seconds"] for r in subrows]
         )
-        out["avg_elapsed_hf_paired_only_seconds"] = mean_or_nan(
-            [r["elapsed_hf_paired_only_seconds"] for r in subrows]
-        )
+        out["avg_parallel_estimated_elapsed_hf_paired_only_seconds"] = mean_or_nan(
+            [r["parallel_estimated_elapsed_hf_paired_only_seconds"] for r in subrows]
+        )  # average over this (n, B)'s R macro-reps
         out["avg_elapsed_total_macrorep_seconds"] = mean_or_nan(
             [r["elapsed_total_macrorep_seconds"] for r in subrows]
         )
 
+        # Average share of the budget actually used in each macro-rep. Close to 1
+        # means the estimated costs from the pilot were accurate, because (m, M)
+        # and m_HF were chosen so that the pilot's per-solve costs add up to B:
+        # m * c_HF + (m + M) * c_LF ≈ B for ACV, and m_HF * c_HF ≈ B for HF same-budget.
+        out["avg_acv_spend_ratio"] = mean_or_nan(
+            [r["acv_spend_ratio"] for r in subrows]
+        )  # average over this (n, B)'s R macro-reps
+        out["avg_hf_budget_spend_ratio"] = mean_or_nan(
+            [r["hf_budget_spend_ratio"] for r in subrows]
+        )  # average over this (n, B)'s R macro-reps
+
         summary_rows.append(out)
 
     return summary_rows
+
+
+# =============================================================================
+# Worker processes: setup and tasks
+# =============================================================================
+
+# Per-process state built once by _init_worker and read by every task in that process
+_WORKER: Dict[str, Any] = {}
+
+
+def _init_worker(setup: Dict[str, Any], quiet_logs: bool = True):
+    """
+    Set up one worker process: one base ensemble and a warm-up solve, and quiet
+    logs in pool workers.
+
+    Also called in the main process when --workers is 1, so serial and parallel
+    runs follow exactly the same steps and give the same results.
+    """
+    if quiet_logs:
+        # quiet per-solve INFO logs; ef.py resets the logger level each solve, so setLevel won't stick
+        logging.disable(logging.INFO)
+
+    ensemble = load_model_ensemble_for_uq(
+        model_module_name=setup["model_module"],
+        model_name=setup["model_name"],
+        use_integer=setup["use_integer"],
+        seed=setup["main_seed"],
+        with_replacement=setup["with_replacement"],
+        lf_model_type=setup["lf_model_type"],
+    )
+    _WORKER.update(
+        ensemble=ensemble,
+        xhat=setup["xhat"],
+        solver_name=setup["solver_name"],
+        solver_options=setup["solver_options"],
+    )
+
+    # warm-up solve: keeps first-call setup (imports, solver start-up) out of the recorded times
+    for model in (ensemble.high_fidelity_model(), ensemble.low_fidelity_model()):
+        batch = model.draw_batch_of_scenarios(n=1, replication_id=0)
+        model.replication_gap(
+            xhat=setup["xhat"],
+            sampled_scenarios=batch,
+            solver_name=setup["solver_name"],
+            solver_options=setup["solver_options"],
+        )
+
+
+def _true_gap_task():
+    """Compute the finite-population true gap; returns (results dict, seconds)."""
+    return compute_true_gap_with_timer(
+        model=_WORKER["ensemble"].high_fidelity_model(),
+        xhat=_WORKER["xhat"],
+        solver_name=_WORKER["solver_name"],
+        solver_options=_WORKER["solver_options"],
+        verbose=False,
+    )
+
+
+def _pilot_task(fidelity: str, batch, batch_size: int, delay_seconds: float):
+    """Solve one pilot batch with the HF ("hf") or LF ("lf") model; returns (gap, seconds)."""
+    ensemble = _WORKER["ensemble"]
+    model = (
+        ensemble.high_fidelity_model() if fidelity == "hf" else ensemble.low_fidelity_model()
+    )
+    return evaluate_pilot_batch(
+        model=model,
+        xhat=_WORKER["xhat"],
+        batch=batch,
+        batch_size=batch_size,
+        solver_name=_WORKER["solver_name"],
+        solver_options=_WORKER["solver_options"],
+        artificial_delay_seconds=delay_seconds,
+    )
+
+
+def _macrorep_task(macrorep_kwargs: Dict[str, Any], pilot_dict: Dict[str, Any]):
+    """
+    Run one macro-replication with `run_one_macrorep`.
+
+    The pilot arrives as plain numbers and is rebuilt here, because pilot_info
+    holds PyApprox objects that can't be sent between processes.
+    """
+    return run_one_macrorep(
+        **macrorep_kwargs,
+        xhat=_WORKER["xhat"],
+        pilot_info=pilot_info_from_dict(pilot_dict),
+    )
+
+
+def _run_tasks(executor, tasks, on_done=None):
+    """
+    Run each (func, args) task, in the pool or in this process when executor is
+    None. Returns the results in task order, whatever order they finish in.
+    """
+    results = [None] * len(tasks)
+    if executor is None:
+        for i, (func, func_args) in enumerate(tasks):
+            results[i] = func(*func_args)
+            if on_done is not None:
+                on_done(i + 1, len(tasks))
+        return results
+
+    futures = {executor.submit(func, *func_args): i for i, (func, func_args) in enumerate(tasks)}
+    for num_done, future in enumerate(concurrent.futures.as_completed(futures), start=1):
+        results[futures[future]] = future.result()  # re-raises a worker's exception here
+        if on_done is not None:
+            on_done(num_done, len(tasks))
+    return results
+
+
+def pilot_settings(args, n: int, solver_options) -> Dict[str, Any]:
+    """Everything that changes a pilot's batches or solves; a saved pilot is reused only if these match."""
+    return {
+        "model_module": args.model_module,
+        "model_name": args.model_name,
+        "use_integer": args.use_integer,
+        "lf_model_type": args.lf_model_type,
+        "solver_name": args.solver_name,
+        "solver_options": solver_options,
+        "n": int(n),
+        "n_pilot": int(args.n_pilot),
+        # a different pilot seed for each n, as before
+        "pilot_seed": int(args.main_seed + 1000 * n),
+        "hf_cost_delay_seconds": float(args.hf_cost_delay_seconds),
+        "lf_cost_delay_seconds": float(args.lf_cost_delay_seconds),
+    }
+
+
+def true_gap_settings(args, solver_options) -> Dict[str, Any]:
+    """Everything the true gap depends on besides xhat (the HF model and the solver)."""
+    return {
+        "model_module": args.model_module,
+        "model_name": args.model_name,
+        "use_integer": args.use_integer,
+        "solver_name": args.solver_name,
+        "solver_options": solver_options,
+    }
 
 
 # =============================================================================
@@ -721,6 +930,10 @@ def summarize_macrorep_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def main():
+    """
+    Run the budgeted UQ sweep: true gap and pilots first, then every
+    (n, budget, macro-rep), then the CSVs, debug JSON and post-hoc pilot check.
+    """
     args = parse_args()
     total_start = time.time()  # reset timer at start of run
 
@@ -737,12 +950,25 @@ def main():
     # Basic validation
     if args.macro_replications < 1:
         raise ValueError("--macro-replications must be >= 1.")
+    if args.macro_rep_start < 0:
+        raise ValueError("--macro-rep-start must be >= 0.")
+    if args.macro_rep_start + args.macro_replications > MAX_MACRO_REP_END:
+        raise ValueError(
+            f"--macro-rep-start + --macro-replications must be <= {MAX_MACRO_REP_END}, "
+            "because build_macro_seed gives repeated seeds from macro-rep id 1000 on."
+        )
+    if args.workers < 1:
+        raise ValueError("--workers must be >= 1.")
+    if not reuse_pilot and args.workers > 1:
+        raise ValueError("--redo-pilot-per-macrorep runs serially; use --workers 1.")
     if args.n_pilot < 1:
         raise ValueError("--n-pilot must be >= 1.")
     if len(n_values) == 0:
         raise ValueError("--n-values must contain at least one integer.")
     if len(budget_values) == 0:
         raise ValueError("--budget-values must contain at least one float.")
+
+    macro_rep_ids = range(args.macro_rep_start, args.macro_rep_start + args.macro_replications)
 
     # Create one timestamped output directory so all CSVs, debug files,
     # and any later plots from this run stay grouped together.
@@ -754,7 +980,12 @@ def main():
         mrp_seed=args.main_seed,
         candidate_scen_count=args.candidate_scen_count,
         acv_mrp_flag=True,
-        m_values=[args.macro_replications],
+        # a later chunk shows its id range, so its folder isn't mistaken for the first run
+        m_values=(
+            [args.macro_replications]
+            if args.macro_rep_start == 0
+            else [args.macro_rep_start, args.macro_rep_start + args.macro_replications]
+        ),
         n_values=n_values,
         M_values=None,
         base_dir="budgeted_uq_outputs",
@@ -763,6 +994,10 @@ def main():
     output_summary_csv = str(place_output_in_run_dir(run_dir, args.output_summary_csv))
     output_macro_csv = str(place_output_in_run_dir(run_dir, args.output_macro_csv))
     debug_json_file = str(place_output_in_run_dir(run_dir, args.debug_json_file))
+    posthoc_csv = str(run_dir / "posthoc_pilot_check.csv")
+
+    # saved pilots and true gap live here; another run can point --pilot-dir at this folder
+    pilot_dir = Path(args.pilot_dir) if args.pilot_dir else run_dir
 
     log(f"Created run directory: {run_dir}", t0=total_start, verbose=args.verbose)
 
@@ -778,6 +1013,8 @@ def main():
         verbose=args.verbose,
         t0=total_start,
     )
+    # plain floats, so xhat can be written to JSON and compared with check_same_xhat
+    xhat_values = {str(k): float(v) for k, v in xhat.items()}
 
     # -------------------------------------------------------------------------
     # Load ensemble once to validate the module interface
@@ -795,162 +1032,285 @@ def main():
     full_scenarios = hf_model.scenario_population().scenarios()
     hf_model.scenario_population().validate(full_scenarios)
 
-    # -------------------------------------------------------------------------
-    # True gap benchmark once
-    # -------------------------------------------------------------------------
-    true_gap_results = None
-    true_gap_elapsed = 0.0
-
-    # If requested, compute the finite-population benchmark once and reuse it
-    # across the whole sweep
-    if args.compute_true_gap:
-        true_gap_results, true_gap_elapsed = compute_true_gap_with_timer(
-            model=hf_model,
-            xhat=xhat,
-            solver_name=args.solver_name,
-            solver_options=solver_options,
-            verbose=args.verbose,
-            t0=total_start,
-        )
-        true_gap_value = true_gap_results["true_gap"]
-    else:
-        true_gap_value = float("nan")
+    machine = machine_info()
 
     # -------------------------------------------------------------------------
-    # Pilot cache by n
+    # Workers: a pool of --workers processes, or this process when --workers is 1
     # -------------------------------------------------------------------------
-
-    # Cache pilot results by n so the same pilot covariance/cost estimates can be
-    # reused across budgets and macro-reps when desired.
-    pilot_cache: Dict[int, Dict[str, Any]] = {}
-
-    macro_rows: List[Dict[str, Any]] = []
-
-    # Keep a structured debug object so expensive runs can be audited later
-    # without re-running the experiment.
-    debug_obj: Dict[str, Any] = {
-        "run_dir": str(run_dir),
-        "xhat_file": str(xhat_path),
-        "candidate_obj": safe_float(candidate_obj),
-        "candidate_elapsed_seconds": safe_float(candidate_elapsed),
-        "true_gap_elapsed_seconds": safe_float(true_gap_elapsed),
-        "settings": {
-            "model_module": args.model_module,
-            "model_name": args.model_name,
-            "lf_model_type": args.lf_model_type,
-            "solver_name": args.solver_name,
-            "alpha": args.alpha,
-            "main_seed": args.main_seed,
-            "candidate_seed": args.candidate_seed,
-            "n_values": n_values,
-            "budget_values": budget_values,
-            "macro_replications": args.macro_replications,
-            "n_pilot": args.n_pilot,
-            "count_pilot_cost_against_budget": args.count_pilot_cost_against_budget,
-            "reuse_pilot_across_macroreps": reuse_pilot,
-        },
-        "pilot_by_n": {},
+    worker_setup = {
+        "model_module": args.model_module,
+        "model_name": args.model_name,
+        "use_integer": args.use_integer,
+        "lf_model_type": args.lf_model_type,
+        "with_replacement": mrp_with_replacement,
+        "main_seed": args.main_seed,
+        "xhat": xhat,
+        "solver_name": args.solver_name,
+        "solver_options": solver_options,
     }
-
-    # -------------------------------------------------------------------------
-    # Main loops: first n, then budget, then macro-replication
-    # -------------------------------------------------------------------------
-    # Outer loop over n:
-    # pilot covariance/cost estimates are specific to that batch size.
-    for n in n_values:
-        log(
-            f"=== Starting experiments for n={n} ===",
-            t0=total_start,
-            verbose=args.verbose,
+    if args.workers > 1:
+        executor = concurrent.futures.ProcessPoolExecutor(
+            max_workers=args.workers, initializer=_init_worker, initargs=(worker_setup, True)
         )
+    else:
+        executor = None
+        # serial runs keep the full per-solve logs, as before
+        _init_worker(worker_setup, quiet_logs=False)
 
-        # Reuse one pilot per n if requested. This avoids repeating the expensive
-        # pilot phase for every budget and macro-replication.
+    try:
+        # ---------------------------------------------------------------------
+        # True gap and pilots: load saved ones, compute the rest as one set of tasks
+        # ---------------------------------------------------------------------
+        setup_tasks, setup_keys = [], []
+
+        true_gap_results = None
+        true_gap_elapsed = 0.0
+        true_gap_path = pilot_dir / "true_gap.json"
+        if args.compute_true_gap:
+            if true_gap_path.exists():
+                true_gap_record = load_json_record(
+                    true_gap_path, true_gap_settings(args, solver_options), xhat
+                )
+                true_gap_results = true_gap_record["true_gap_results"]
+                log(f"Loaded true gap from {true_gap_path}", t0=total_start, verbose=args.verbose)
+            else:
+                # submitted first: the longest single task, so it should start first
+                setup_tasks.append((_true_gap_task, ()))
+                setup_keys.append(("true_gap",))
+
+        pilot_records: Dict[int, Dict[str, Any]] = {}
+        pilots_to_compute = []
         if reuse_pilot:
-            pilot_info = run_pyapprox_pilot(
-                ensemble=base_ensemble,
-                xhat=xhat,
-                batch_size=n,
-                solver_name=args.solver_name,
-                solver_options=solver_options,
-                # use a different pilot seed for each n;
-                # the same pilot is then reused across all budgets and macro-reps for that n
-                seed=args.main_seed + 1000 * n,
-                n_pilot=args.n_pilot,
-                hf_cost_delay_seconds=args.hf_cost_delay_seconds,
-                lf_cost_delay_seconds=args.lf_cost_delay_seconds,
-                verbose=args.verbose,
-                t0=total_start,
-            )
-            pilot_cache[n] = pilot_info
+            for n in n_values:
+                pilot_path = pilot_dir / f"pilot_n{n}.json"
+                settings = pilot_settings(args, n, solver_options)
+                if pilot_path.exists():
+                    pilot_records[n] = load_json_record(pilot_path, settings, xhat)
+                    log(f"Loaded pilot for n={n} from {pilot_path}", t0=total_start, verbose=args.verbose)
+                    continue
 
-            # Store pilot diagnostics in debug object for later inspection
-            debug_obj["pilot_by_n"][str(n)] = {
-                "estimated_hf_cost": float(pilot_info["costs_np"][0]),
-                "estimated_lf_cost": float(pilot_info["costs_np"][1]),
-                "pilot_rho_hat": float(pilot_info["rho_hat_pilot"]),
-                "pilot_elapsed_seconds": float(pilot_info["pilot_elapsed_seconds"]),
-            }
+                pilots_to_compute.append(n)
+                batches = draw_pilot_batches(
+                    ensemble=base_ensemble,
+                    batch_size=n,
+                    seed=settings["pilot_seed"],
+                    n_pilot=args.n_pilot,
+                )
+                # one task per (n, fidelity, batch j); HF and LF solve the same N_pilot batches
+                for fidelity, delay in (
+                    ("hf", args.hf_cost_delay_seconds),
+                    ("lf", args.lf_cost_delay_seconds),
+                ):
+                    for j in range(args.n_pilot):
+                        setup_tasks.append((_pilot_task, (fidelity, batches[:, j], n, delay)))
+                        setup_keys.append(("pilot", n, fidelity, j))
 
-        # Middle loop over total budget values.
-        for budget_idx, budget in enumerate(budget_values):
+        if setup_tasks:
             log(
-                f"--- Budget sweep: n={n}, budget={budget} ---",
+                f"Running {len(setup_tasks)} true-gap/pilot tasks on {args.workers} worker(s) ...",
+                t0=total_start,
+                verbose=args.verbose,
+            )
+        setup_start = time.time()
+        setup_results = dict(zip(setup_keys, _run_tasks(executor, setup_tasks)))
+        setup_wall_seconds = time.time() - setup_start
+
+        if ("true_gap",) in setup_results:
+            true_gap_results, true_gap_elapsed = setup_results[("true_gap",)]
+            save_json_record(
+                true_gap_path,
+                {
+                    "settings": true_gap_settings(args, solver_options),
+                    "xhat_file": str(xhat_path),
+                    "xhat": xhat_values,
+                    "true_gap_results": true_gap_results,
+                    "elapsed_seconds": true_gap_elapsed,
+                    **machine,
+                },
+            )
+        true_gap_value = (
+            true_gap_results["true_gap"] if true_gap_results is not None else float("nan")
+        )
+        if true_gap_results is not None:
+            log(f"True gap = {true_gap_value}", t0=total_start, verbose=args.verbose)
+
+        for n in pilots_to_compute:
+            hf_results = [setup_results[("pilot", n, "hf", j)] for j in range(args.n_pilot)]
+            lf_results = [setup_results[("pilot", n, "lf", j)] for j in range(args.n_pilot)]
+            settings = pilot_settings(args, n, solver_options)
+            pilot_records[n] = build_pilot_record(
+                settings=settings,
+                hf_gap=[gap for gap, _ in hf_results],
+                lf_gap=[gap for gap, _ in lf_results],
+                hf_seconds=[seconds for _, seconds in hf_results],
+                lf_seconds=[seconds for _, seconds in lf_results],
+                seed=settings["pilot_seed"],
+                workers=args.workers,
+                xhat_file=str(xhat_path),
+                xhat=xhat_values,
+                **machine,
+            )
+            save_json_record(pilot_dir / f"pilot_n{n}.json", pilot_records[n])
+
+        for n in pilot_records:
+            log(
+                (
+                    f"Pilot for n={n}: HF cost={pilot_records[n]['hf_cost']:.4f}s, "
+                    f"LF cost={pilot_records[n]['lf_cost']:.4f}s, rho={pilot_records[n]['rho_hat']:.4f}"
+                ),
                 t0=total_start,
                 verbose=args.verbose,
             )
 
-            # Inner loop over macro-replications so empirical metrics such as
-            # coverage and realized improvement can be estimated by repetition.
-            for macro_rep in range(args.macro_replications):
-                # Optionally redo the pilot per macro-rep. This is more expensive
-                # but closer to a full end-to-end use case.
-                if reuse_pilot:
-                    this_pilot_info = pilot_cache[n]
-                else:
-                    ensemble_for_pilot = load_model_ensemble_for_uq(
-                        model_module_name=args.model_module,
-                        model_name=args.model_name,
-                        use_integer=args.use_integer,
-                        seed=build_macro_seed(args.main_seed, n, budget_idx, macro_rep),
-                        with_replacement=mrp_with_replacement,
-                        lf_model_type=args.lf_model_type,
-                    )
-                    this_pilot_info = run_pyapprox_pilot(
-                        ensemble=ensemble_for_pilot,
-                        xhat=xhat,
-                        batch_size=n,
-                        solver_name=args.solver_name,
-                        solver_options=solver_options,
-                        seed=build_macro_seed(args.main_seed, n, budget_idx, macro_rep),
-                        n_pilot=args.n_pilot,
-                        hf_cost_delay_seconds=args.hf_cost_delay_seconds,
-                        lf_cost_delay_seconds=args.lf_cost_delay_seconds,
-                        verbose=args.verbose,
-                        t0=total_start,
-                    )
+        # Keep a structured debug object so expensive runs can be audited later
+        # without re-running the experiment.
+        debug_obj: Dict[str, Any] = {
+            "run_dir": str(run_dir),
+            "xhat_file": str(xhat_path),
+            "xhat": xhat_values,
+            "candidate_obj": safe_float(candidate_obj),
+            "candidate_elapsed_seconds": safe_float(candidate_elapsed),
+            "true_gap_elapsed_seconds": safe_float(true_gap_elapsed),
+            "pilot_and_true_gap_wall_seconds": float(setup_wall_seconds),
+            **machine,
+            "settings": {
+                "model_module": args.model_module,
+                "model_name": args.model_name,
+                "lf_model_type": args.lf_model_type,
+                "solver_name": args.solver_name,
+                "solver_options": solver_options,
+                "alpha": args.alpha,
+                "main_seed": args.main_seed,
+                "candidate_seed": args.candidate_seed,
+                "n_values": n_values,
+                "budget_values": budget_values,
+                "macro_replications": args.macro_replications,
+                "macro_rep_start": args.macro_rep_start,
+                "workers": args.workers,
+                "n_pilot": args.n_pilot,
+                "pilot_dir": str(pilot_dir.resolve()),
+                "mrp_with_replacement": mrp_with_replacement,
+                "count_pilot_cost_against_budget": args.count_pilot_cost_against_budget,
+                "reuse_pilot_across_macroreps": reuse_pilot,
+            },
+            "pilot_by_n": {
+                str(n): {
+                    "estimated_hf_cost": record["hf_cost"],
+                    "estimated_lf_cost": record["lf_cost"],
+                    "pilot_rho_hat": record["rho_hat"],
+                    "pilot_rho_ci95": record["rho_ci95"],
+                    "pilot_file": str(pilot_dir / f"pilot_n{n}.json"),
+                }
+                for n, record in pilot_records.items()
+            },
+        }
 
-                # Run one full macro-replication for this (n, budget) setting:
-                # allocate the budget, run ACV, run HF-only baselines, and record results.
-                row = run_one_macrorep(
-                    args=args,
-                    model_module_name=args.model_module,
-                    model_name=args.model_name,
-                    lf_model_type=args.lf_model_type,
-                    xhat=xhat,
-                    n=n,
-                    budget=budget,
-                    budget_idx=budget_idx,
-                    macro_rep=macro_rep,
-                    alpha=args.alpha,
-                    main_with_replacement=mrp_with_replacement,
-                    pilot_info=this_pilot_info,
-                    count_pilot_cost_against_budget=args.count_pilot_cost_against_budget,
-                    true_gap=true_gap_value,
+        # ---------------------------------------------------------------------
+        # Macro-replications
+        # ---------------------------------------------------------------------
+        if reuse_pilot:
+            # workers don't print per-macro-rep progress; 96 interleaved streams would be unreadable
+            task_args = (
+                args if executor is None else argparse.Namespace(**{**vars(args), "verbose": False})
+            )
+            specs = [
+                (n, budget_idx, budget, macro_rep)
+                for n in n_values
+                for budget_idx, budget in enumerate(budget_values)
+                for macro_rep in macro_rep_ids
+            ]
+            if executor is not None:
+                # largest budgets first, so the pool doesn't finish waiting on one long task
+                specs.sort(key=lambda spec: -spec[2])
+
+            macro_tasks = [
+                (
+                    _macrorep_task,
+                    (
+                        {
+                            "args": task_args,
+                            "model_module_name": args.model_module,
+                            "model_name": args.model_name,
+                            "lf_model_type": args.lf_model_type,
+                            "n": n,
+                            "budget": budget,
+                            "budget_idx": budget_idx,
+                            "macro_rep": macro_rep,
+                            "alpha": args.alpha,
+                            "main_with_replacement": mrp_with_replacement,
+                            "count_pilot_cost_against_budget": args.count_pilot_cost_against_budget,
+                            "true_gap": true_gap_value,
+                            "t0": total_start,
+                        },
+                        pilot_records[n],  # plain numbers; the worker rebuilds pilot_info from them
+                    ),
+                )
+                for n, budget_idx, budget, macro_rep in specs
+            ]
+
+            def report_progress(num_done, num_total):
+                log(
+                    f"Finished {num_done}/{num_total} macro-replications",
                     t0=total_start,
+                    verbose=args.verbose,
                 )
 
-                macro_rows.append(row)
+            macro_rows = _run_tasks(executor, macro_tasks, on_done=report_progress)
+        else:
+            # Fresh pilot per macro-rep (serial only): the original workflow,
+            # kept for end-to-end checks of the full pilot + allocation path.
+            macro_rows = []
+            for n in n_values:
+                for budget_idx, budget in enumerate(budget_values):
+                    for macro_rep in macro_rep_ids:
+                        macro_seed = build_macro_seed(args.main_seed, n, budget_idx, macro_rep)
+                        ensemble_for_pilot = load_model_ensemble_for_uq(
+                            model_module_name=args.model_module,
+                            model_name=args.model_name,
+                            use_integer=args.use_integer,
+                            seed=macro_seed,
+                            with_replacement=mrp_with_replacement,
+                            lf_model_type=args.lf_model_type,
+                        )
+                        this_pilot_info = run_pyapprox_pilot(
+                            ensemble=ensemble_for_pilot,
+                            xhat=xhat,
+                            batch_size=n,
+                            solver_name=args.solver_name,
+                            solver_options=solver_options,
+                            seed=macro_seed,
+                            n_pilot=args.n_pilot,
+                            hf_cost_delay_seconds=args.hf_cost_delay_seconds,
+                            lf_cost_delay_seconds=args.lf_cost_delay_seconds,
+                            verbose=args.verbose,
+                            t0=total_start,
+                        )
+                        macro_rows.append(
+                            run_one_macrorep(
+                                args=args,
+                                model_module_name=args.model_module,
+                                model_name=args.model_name,
+                                lf_model_type=args.lf_model_type,
+                                xhat=xhat,
+                                n=n,
+                                budget=budget,
+                                budget_idx=budget_idx,
+                                macro_rep=macro_rep,
+                                alpha=args.alpha,
+                                main_with_replacement=mrp_with_replacement,
+                                pilot_info=this_pilot_info,
+                                count_pilot_cost_against_budget=args.count_pilot_cost_against_budget,
+                                true_gap=true_gap_value,
+                                t0=total_start,
+                            )
+                        )
+    finally:
+        if executor is not None:
+            # after a failed task, drop the queued ones instead of running them all first
+            executor.shutdown(cancel_futures=True)
+
+    # same row order whatever order the tasks finished in
+    macro_rows.sort(key=lambda r: (r["n"], r["budget_index"], r["macro_replication"]))
 
     # -------------------------------------------------------------------------
     # Write outputs
@@ -979,6 +1339,11 @@ def main():
     log(
         f"Wrote summary CSV: {output_summary_csv}", t0=total_start, verbose=args.verbose
     )
+
+    # the check compares one shared pilot with the pooled main run, so it needs a shared pilot
+    if reuse_pilot:
+        write_csv(posthoc_pilot_check(feasible_macro_rows), posthoc_csv)
+        log(f"Wrote post-hoc pilot check CSV: {posthoc_csv}", t0=total_start, verbose=args.verbose)
 
     if args.save_debug_json:
         debug_obj["true_gap_results"] = true_gap_results
