@@ -1,3 +1,4 @@
+import json
 import math
 import numpy as np
 import pytest
@@ -7,10 +8,17 @@ with or_topas.util.try_import() as pyapprox_available:
     import pyapprox
 
 from sparow.conf_intervals.options import UQOptions
-from sparow.conf_intervals.standard_mrp import StandardMRP
+from sparow.conf_intervals.standard_mrp import StandardMRP, mrp_stats_from_values
 from sparow.conf_intervals.acv_mrp import ACVMRP
 from sparow.conf_intervals.scenario_sampler import ScenarioSampler
-from sparow.conf_intervals.experiment_helpers import build_candidate_solution
+from sparow.conf_intervals.scenario_population import FiniteScenarioPopulation
+from sparow.conf_intervals.sp_model_wrapper_for_uq import SPModelWrapperforUQ
+from sparow.conf_intervals.evaluate_true_optimality_gap import TrueOptimalityGapEvaluator
+from sparow.conf_intervals.experiment_helpers import (
+    build_candidate_solution,
+    run_standard_mrp,
+    run_acvmrp,
+)
 
 from sparow.conf_intervals.pyapprox_interface import (
     convert_pyapprox_allocation_to_acvmrp_params,
@@ -19,9 +27,21 @@ from sparow.conf_intervals.pyapprox_interface import (
 from sparow.conf_intervals.pyapprox_helpers import (
     run_pyapprox_pilot,
     allocate_pyapprox_budget,
+    hf_replications_for_same_budget,
+    build_pilot_info_from_pairs,
+    pilot_info_to_dict,
+    pilot_info_from_dict,
+    check_same_xhat,
+    save_json_record,
+    load_json_record,
 )
 
-from sparow.sp.examples.farmers.MRPfarmers import get_sp_model_for_uq
+from sparow.sp.examples.farmers.MRPfarmers import (
+    get_sp_model_for_uq,
+    Basic_scendata,
+    model_builder,
+    app_data,
+)
 from sparow.sp.examples.facilityloc.uq_discrete_facilityloc import (
     get_model_ensemble_for_uq,
 )
@@ -339,6 +359,84 @@ def test_mrp_run_reproducibility(advanced_model):
     )
 
 
+# ============================================================================
+# First-stage variable order
+# ============================================================================
+
+# The order MRPfarmers declares its first-stage variables in (not alphabetical)
+FARMERS_DECLARED_ORDER = [
+    "DevotedAcreage[WHEAT]",
+    "DevotedAcreage[CORN]",
+    "DevotedAcreage[SUGAR_BEETS]",
+]
+
+
+def basic_farmers_with_order(first_stage_variable_order):
+    """
+    Basic Farmers wrapper built as in MRPfarmers.get_sp_model_for_uq, but with a chosen
+    declared first-stage order, so a test can change only that order.
+    """
+    population = FiniteScenarioPopulation(
+        scenarios=Basic_scendata["scenarios"],
+        required_scenario_keys=["Yield"],
+        scenario_vector_keys=[],
+    )
+    return SPModelWrapperforUQ(
+        name="Basic",
+        fidelity="high",
+        scenario_population=population,
+        # the true gap uses every scenario, so the sampler's seed doesn't matter here
+        scenario_sampler=ScenarioSampler(
+            scenario_population=population, seed=12345, with_replacement=True
+        ),
+        model_builder=model_builder,
+        app_data=dict(app_data, use_integer=False),
+        first_stage_variables=["DevotedAcreage[*]"],
+        first_stage_variable_order=first_stage_variable_order,
+    )
+
+
+def test_first_stage_variable_declaration_order():
+    """
+    (a) Checks that xhat is evaluated with each value in its own first-stage variable,
+    irrespective of the order in which the user declares those variables. NOTE: sp.evaluate
+    places values by position in alphabetical order, so the wrapper must list xhat's values
+    that way too.
+
+    (b) For Basic Farmers: xhat plants 140 acres of wheat, 90 of corn and 270 of sugar
+    beets. Declaring the crops in MRPfarmers' order, alphabetically or reverse-alphabetically
+    must give the same xhat value and true gap; the true optimal value must match the
+    textbook value.
+    """
+    xhat = {
+        "DevotedAcreage[WHEAT]": 140.0,
+        "DevotedAcreage[CORN]": 90.0,
+        "DevotedAcreage[SUGAR_BEETS]": 270.0,
+    }
+    orders = {
+        "declared": FARMERS_DECLARED_ORDER,
+        "alphabetical": sorted(FARMERS_DECLARED_ORDER),
+        "reverse-alphabetical": sorted(FARMERS_DECLARED_ORDER, reverse=True),
+    }
+    results = {
+        label: TrueOptimalityGapEvaluator(
+            model=basic_farmers_with_order(order), solver_name="highs"
+        ).compute_true_gap(xhat=xhat)
+        for label, order in orders.items()
+    }
+
+    reference = results["alphabetical"]
+    for label, result in results.items():
+        # the optimum doesn't use xhat, so this only confirms the model itself:
+        # Birge & Louveaux's textbook optimum, an expected profit of 108390
+        assert result["true_optimal_value"] == pytest.approx(-108390.0), label
+        # xhat's value and the gap are what change if values land in the wrong variables
+        assert result["xhat_true_value"] == pytest.approx(
+            reference["xhat_true_value"]
+        ), label
+        assert result["true_gap"] == pytest.approx(reference["true_gap"]), label
+
+
 # =============================================================================
 # Tests for multifidelity model/ensemble construction
 # =============================================================================
@@ -611,3 +709,175 @@ def test_acvmrp_variance_reduction_compares_estimator_variances(facilityloc_ense
     expected_factor = 1.0 / (1.0 - (rho_hat**2) * M / (m + M))
 
     assert results["variance_reduction_factor"] == pytest.approx(expected_factor)
+
+
+# =============================================================================
+# Tests for the parallel budgeted runs (bin/run_budgeted_uq_experiments.py)
+# =============================================================================
+
+
+def test_acv_paired_and_hf_same_budget_share_first_m_replications(
+    facilityloc_ensemble,
+):
+    """
+    Within one macro-replication, ACV's m paired HF replications and the first m
+    replications of the HF-only same-budget baseline must use the same scenario
+    batches and give the same gap estimates. Batch k comes from the model's
+    sampler and replication id k, not from the seed= argument, so this holds
+    even though the script passes each estimator a different seed=.
+    """
+    m, M, m_hf = 3, 2, 5
+    macro_seed = 678
+    common = dict(
+        xhat=XHAT_DISCRETE_FACILITYLOC,
+        n=4,
+        alpha=0.05,
+        with_replacement=True,
+        solver_name="highs",
+        solver_options=None,
+        verbose=False,
+    )
+
+    # same calls as run_one_macrorep: one ensemble, seed= offsets as in the script
+    acv = run_acvmrp(
+        ensemble=facilityloc_ensemble, m=m, M=M, seed=macro_seed + 1000000, **common
+    )
+    hf_budget = run_standard_mrp(
+        model=facilityloc_ensemble.high_fidelity_model(),
+        m=m_hf,
+        seed=macro_seed + 2000000,
+        **common,
+    )
+
+    # same scenario batches for replications 0..m-1
+    for k in range(m):
+        assert (
+            acv["paired_replications"][k]["sampled_indices"]
+            == hf_budget["sampled_indices_by_replication"][k]
+        )
+
+    # same gap estimates; StandardMRP clamps tiny negative gaps to 0 and ACV keeps the raw values
+    np.testing.assert_array_equal(
+        np.maximum(acv["F_values"], 0.0), hf_budget["replication_values"][:m]
+    )
+
+
+def test_hf_paired_only_reuse_matches_a_separate_run(hf_model):
+    """
+    HF paired-only reuses the first m of HF same-budget's m_HF replications
+    instead of re-solving them. A separate m-replication run (the old way)
+    must give exactly the same statistics.
+    """
+    m, m_hf = 3, 6
+    common = dict(
+        n=4,
+        alpha=0.05,
+        seed=678,
+        with_replacement=True,
+        solver_name="highs",
+        verbose=False,
+    )
+
+    long_run = StandardMRP(model=hf_model, options=UQOptions(m=m_hf, **common)).run(
+        XHAT_DISCRETE_FACILITYLOC
+    )
+    short_run = StandardMRP(model=hf_model, options=UQOptions(m=m, **common)).run(
+        XHAT_DISCRETE_FACILITYLOC
+    )
+    # what run_one_macrorep now does for HF paired-only
+    reused = mrp_stats_from_values(long_run["replication_values"][:m], common["alpha"])
+
+    np.testing.assert_array_equal(
+        reused["replication_values"], short_run["replication_values"]
+    )
+    for key in (
+        "point_estimate",
+        "sample_variance",
+        "sample_std",
+        "t_statistic",
+        "half_width",
+        "ci_upper",
+    ):
+        assert reused[key] == short_run[key], key
+
+
+def correlated_pairs(n_pairs=40, rho=0.9, seed=0):
+    """
+    Synthetic (HF gap, LF gap) pairs with correlation about rho, for tests of
+    the pilot helpers that need no solves.
+    """
+    rng = np.random.default_rng(seed)
+    z = rng.standard_normal((2, n_pairs))
+    hf = 100.0 + 10.0 * z[0]
+    # mixing in independent noise sets the correlation between the two outputs
+    lf = 80.0 + 8.0 * (rho * z[0] + math.sqrt(1.0 - rho**2) * z[1])
+    return hf, lf
+
+
+@pytest.mark.skipif(not pyapprox_available, reason="pyapprox not installed")
+def test_pilot_info_from_pairs_matches_numpy_and_survives_round_trip():
+    """
+    pilot_info rebuilt from plain numbers must give the same covariance and the
+    same allocation, because worker processes and saved pilot files carry only
+    those numbers.
+    """
+    hf, lf = correlated_pairs()
+    info = build_pilot_info_from_pairs(hf, lf, hf_cost=2.0, lf_cost=0.5)
+
+    np.testing.assert_allclose(info["cov_np"], np.cov(np.vstack([hf, lf])), rtol=1e-12)
+    assert info["rho_hat_pilot"] == pytest.approx(np.corrcoef(hf, lf)[0, 1], rel=1e-12)
+    np.testing.assert_array_equal(info["costs_np"], [2.0, 0.5])
+
+    # as sent to a worker (plain dict) and as saved in a pilot JSON file
+    rebuilt = pilot_info_from_dict(json.loads(json.dumps(pilot_info_to_dict(info))))
+
+    budget_args = dict(
+        total_budget=100.0, n_pilot=len(hf), count_pilot_cost_against_budget=False
+    )
+    original_alloc = allocate_pyapprox_budget(pilot_info=info, **budget_args)
+    rebuilt_alloc = allocate_pyapprox_budget(pilot_info=rebuilt, **budget_args)
+    assert (rebuilt_alloc["m_paired"], rebuilt_alloc["M_additional_lf"]) == (
+        original_alloc["m_paired"],
+        original_alloc["M_additional_lf"],
+    )
+    assert (
+        rebuilt_alloc["predicted_pyapprox_var"]
+        == original_alloc["predicted_pyapprox_var"]
+    )
+
+    original_hf = hf_replications_for_same_budget(pilot_info=info, **budget_args)
+    rebuilt_hf = hf_replications_for_same_budget(pilot_info=rebuilt, **budget_args)
+    assert rebuilt_hf["hf_pyapprox_count"] == original_hf["hf_pyapprox_count"]
+
+
+def test_check_same_xhat_allows_float_noise_but_not_a_different_xhat():
+    """
+    A re-solved xhat that differs only by floating-point noise counts as the
+    same xhat; a changed value or variable name does not.
+    """
+    saved = {"x[0]": 200.3, "x[1]": 0.0}
+
+    check_same_xhat(saved, {"x[0]": 200.3000001, "x[1]": 1e-12})
+
+    with pytest.raises(ValueError, match=r"x\[0\]"):
+        check_same_xhat(saved, {"x[0]": 200.4, "x[1]": 0.0})
+    with pytest.raises(ValueError, match="variables"):
+        check_same_xhat(saved, {"x[0]": 200.3, "x[2]": 0.0})
+
+
+def test_load_json_record_rejects_other_settings_or_xhat(tmp_path):
+    """
+    A saved pilot or true gap is reused only for the same settings and xhat;
+    anything else must fail loudly rather than give a wrong allocation.
+    """
+    path = tmp_path / "pilot_n4.json"
+    settings = {"model_module": "m", "n": 4, "n_pilot": 10, "solver_options": None}
+    xhat = {"x[0]": 1.0}
+    save_json_record(path, {"settings": settings, "xhat": xhat, "hf_cost": 2.0})
+
+    assert load_json_record(path, settings, xhat)["hf_cost"] == 2.0
+
+    with pytest.raises(ValueError, match="n_pilot"):
+        load_json_record(path, {**settings, "n_pilot": 20}, xhat)
+    with pytest.raises(ValueError, match="Different xhat"):
+        load_json_record(path, settings, {"x[0]": 2.0})
