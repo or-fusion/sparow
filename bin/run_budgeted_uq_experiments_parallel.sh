@@ -43,7 +43,6 @@ SCRIPT_DIR="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 # Python module that defines: get_model_ensemble_for_uq(...), e.g.
 #   sparow_examples.uq_opf.uq_opf
 #   sparow_examples.uq_facilityloc.uq_discrete_facilityloc
-#   sparow.sp.examples.facilityloc.uq_discrete_facilityloc
 MODEL_MODULE="sparow_examples.uq_opf.uq_opf"
 
 # Optional model name passed into get_model_ensemble_for_uq(...)
@@ -98,7 +97,7 @@ MRP_WITH_REPLACEMENT="true"
 
 # Number of macro-replications used to estimate empirical performance metrics
 # such as coverage, average upper bound, and realized improvement probability
-MACRO_REPLICATIONS=200
+MACRO_REPLICATIONS=5
 
 # First macro-replication id. Runs ids MACRO_REP_START .. MACRO_REP_START + MACRO_REPLICATIONS - 1,
 # so a later run with the next free id adds new, independent macro-replications.
@@ -115,7 +114,7 @@ BUDGET_VALUES="250,300"
 
 # Number of shared pilot samples used to estimate covariance/correlation and
 # model costs before allocating the budget. The pilot runs in parallel.
-N_PILOT=200
+N_PILOT=20
 
 # Folder with a saved pilot (pilot_n{n}.json) and true gap (true_gap.json) to reuse,
 # e.g. an earlier run's folder. Empty: compute them and save them in this run's folder.
