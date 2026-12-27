@@ -317,7 +317,22 @@ echo "Smoke test: ${SMOKE_TEST}"
 # The pilot is always shared across macro-replications here: a fresh pilot per
 # macro-replication (--redo-pilot-per-macrorep) only runs serially.
 # tee keeps the output on screen / in the SLURM log and lets us find the summary CSV for plotting.
-CLI_LOG="$(mktemp)"
+if [ -n "${SLURM_JOB_ID:-}" ]; then
+    # temporary copy of the output in the node's /tmp (TMPDIR above), used to find the summary CSV to plot;
+    # deleted at the end, because SLURM already saves the same output in logs/ (#SBATCH -o above)
+    CLI_LOG="$(mktemp)"
+    # follow SLURM's own log, because the temporary copy can only be read on the compute node
+    PROGRESS_LOG="${SCRIPT_DIR}/logs/budgeted_uq_${SLURM_JOB_ID}.out"
+else
+    # without SLURM nothing else saves the output, so keep this log to look back at later
+    mkdir -p "${SCRIPT_DIR}/logs"
+    # date and time in the name, so a new run doesn't overwrite an older log
+    CLI_LOG="${SCRIPT_DIR}/logs/budgeted_uq_$(date +%Y%m%d_%H%M%S).log"
+    PROGRESS_LOG="${CLI_LOG}"
+fi
+# printed before the run starts, so you can follow it from the beginning
+echo "Follow the progress from another terminal with: tail -f \"${PROGRESS_LOG}\""
+
 python3 -m run_budgeted_uq_experiments \
     --model-module "${MODEL_MODULE}" \
     --model-name "${MODEL_NAME}" \
@@ -360,6 +375,8 @@ if [ "${PLOT_RESULTS}" = "true" ]; then
         echo "Summary CSV path not found in the output (VERBOSE=false?); plot with plot_budgeted_uq_results.py."
     fi
 fi
-rm -f "${CLI_LOG}"
+if [ -n "${SLURM_JOB_ID:-}" ]; then
+    rm -f "${CLI_LOG}"    # delete only the temporary copy; without SLURM the file is the only log, so keep it
+fi
 
 echo "Budgeted UQ experiment run complete."

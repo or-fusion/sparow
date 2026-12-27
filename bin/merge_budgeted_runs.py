@@ -24,8 +24,8 @@ from pathlib import Path
 from sparow.conf_intervals.experiment_helpers import write_csv, write_debug_json
 from sparow.conf_intervals.pyapprox_helpers import check_same_xhat, posthoc_pilot_check
 
-# reuse the run script's summary, so merged and single-run summaries are computed identically
-from run_budgeted_uq_experiments import summarize_macrorep_rows
+# same summary function as the run script, so merged and single-run summaries are computed identically
+from sparow.conf_intervals.macrorep_helpers import summarize_macrorep_rows
 
 # settings that may differ between chunks: they only say which ids a chunk ran, and how
 SETTINGS_ALLOWED_TO_DIFFER = {"macro_replications", "macro_rep_start", "workers", "pilot_dir"}
@@ -129,9 +129,12 @@ def main():
             debug_by_dir[run_dir] = json.load(f)
     check_runs_match(debug_by_dir)
 
-    rows, seen = [], {}
+    rows, failed_rows, seen = [], [], {}
     for run_dir in run_dirs:
-        for row in read_macro_rows(run_dir / args.macro_csv):
+        # failures are listed only in the debug JSON; older runs have no list, so use an empty one
+        run_failed = debug_by_dir[run_dir].get("failed_macro_reps", [])
+        # failures are included, so the check below also catches a repeated id that failed
+        for row in read_macro_rows(run_dir / args.macro_csv) + run_failed:
             key = (row["n"], row["budget"], row["macro_replication"])
             # the same id twice means the same batches twice: not independent replications
             if key in seen:
@@ -139,7 +142,8 @@ def main():
                     f"Macro-replication (n, budget, id) = {key} is in both {seen[key]} and {run_dir}."
                 )
             seen[key] = run_dir
-            rows.append(row)
+            # failures have no results to average, so they are only counted (R_failed)
+            (failed_rows if row.get("failed", False) else rows).append(row)
     # same row order as a single run, whatever order the folders were given in
     rows.sort(key=lambda r: (r["n"], r["budget_index"], r["macro_replication"]))
 
@@ -151,7 +155,7 @@ def main():
     summary_csv = out_dir / args.summary_csv
     write_csv(rows, macro_csv)
     # recomputed from all rows: averages and variances can't be combined from per-run summaries
-    write_csv(summarize_macrorep_rows(rows), summary_csv)
+    write_csv(summarize_macrorep_rows(rows, failed_rows), summary_csv)
     # the check compares one shared pilot with all rows, so it needs a shared pilot
     if first_settings["reuse_pilot_across_macroreps"]:
         write_csv(posthoc_pilot_check(rows), out_dir / "posthoc_pilot_check.csv")
@@ -166,7 +170,11 @@ def main():
         },
         out_dir / "merge_info.json",
     )
-    print(f"Merged {len(rows)} macro-replication rows from {len(run_dirs)} runs into {out_dir}")
+    # show the failures too, so missing rows don't go unnoticed
+    print(
+        f"Merged {len(rows)} macro-replication rows from {len(run_dirs)} runs into {out_dir} "
+        f"({len(failed_rows)} failed macro-replications)"
+    )
 
     if not args.no_plots:
         # the plot script runs at import and reads its CSV path from argv, so run it as a script
