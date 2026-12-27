@@ -8,6 +8,10 @@ __pycache__
 
 *.log
 
+# logs from the parallel run script; the empty folder is kept, because SLURM can't write its log without it
+bin/logs/*
+!bin/logs/.gitkeep
+
 # Ignore Python byte-compiled files
 __pycache__/
 *.py[cod]
