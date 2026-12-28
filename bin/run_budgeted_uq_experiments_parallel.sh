@@ -179,9 +179,11 @@ DEBUG_JSON_FILE="budgeted_uq_debug.json"
 # `command -v module` succeeds only where the `module` command exists, i.e. on the cluster;
 # on a laptop this block is skipped and the already-active Python env is used
 if command -v module >/dev/null 2>&1; then
+    set +u                            # turns the unset-variable check off before conda commands
     module load "${CLUSTER_MODULE}"   # makes conda available (default: miniforge/24.3.0-0)
     eval "$(conda shell.bash hook)"   # sets up `conda activate`, which batch shells don't have by default
     conda activate "${CONDA_ENV}"     # the env with sparow, pyapprox and the solvers (default: acvmrp)
+    set -u                            # check for unset variables again in the rest of this script
 fi
 
 # Libraries such as NumPy/BLAS start one thread per core by default; with WORKERS
