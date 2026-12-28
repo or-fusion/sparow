@@ -190,6 +190,11 @@ fi
 # processes that would be WORKERS x cores threads competing, so use 1 thread each
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
+# Each time Ipopt starts, its threading library (libomp) visits every core in turn to look up the
+# hardware. Many workers doing this at once queue for the same cores, which inflates the solve
+# times (LF most), so turn it off. It does not change the solutions.
+export KMP_AFFINITY=disabled
+
 # Python buffers output written to a file or pipe (e.g. the SLURM log), so progress
 # lines would appear late; 1 = print each line right away
 export PYTHONUNBUFFERED=1
