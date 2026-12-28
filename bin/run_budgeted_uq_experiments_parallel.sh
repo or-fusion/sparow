@@ -2,10 +2,10 @@
 # SLURM reads the #SBATCH lines below when this file is submitted with sbatch; bash ignores them.
 #SBATCH -J budgeted_uq
 #SBATCH -p ou_sloan_batch
-#SBATCH -t 08:00:00              # wall-time limit; raise it for more macro-reps or larger budgets (partition maximum: 1 day)
+#SBATCH -t 16:00:00              # wall-time limit; raise it for more macro-reps or larger budgets (partition maximum: 1 day)
 #SBATCH --nodes=1
 #SBATCH --ntasks=1               # one Python process, which runs the worker pool
-#SBATCH --cpus-per-task=96       # one worker per core; keep 96, so every run gets the same node type (timings depend on it)
+#SBATCH --cpus-per-task=96       # half are used (see WORKERS); keep 96, so every run gets a whole node of the same type (timings depend on it)
 #SBATCH --mem-per-cpu=2G         # one worker (Pyomo + solver) stays well under this
 #SBATCH -o logs/budgeted_uq_%j.out
 #SBATCH -e logs/budgeted_uq_%j.err
@@ -143,9 +143,10 @@ SMOKE_TEST="false"
 # Parallel run
 # -----------------------------------------------------------------------------
 
-# Number of worker processes. ${SLURM_CPUS_PER_TASK:-4} means: under sbatch, the cores
-# SLURM gave the job; otherwise 4. On a laptop, use at most its number of cores.
-WORKERS="${SLURM_CPUS_PER_TASK:-4}"
+# Number of worker processes: half the cores SLURM gave the job (96 -> 48), because with one worker
+# per core the solves slow each other down (LF most), which distorts the HF/LF cost ratio.
+# Without SLURM, 8 / 2 = 4. On a laptop, use at most its number of cores.
+WORKERS="$(( ${SLURM_CPUS_PER_TASK:-8} / 2 ))"
 
 # Cluster environment, loaded only when the `module` command exists (i.e. on the cluster)
 CLUSTER_MODULE="miniforge/24.3.0-0"
