@@ -10,6 +10,7 @@ creates a collection of plots:
   - probability of realized improvement,
   - allocation diagnostics,
   - correlation / alpha diagnostics,
+  - log-scale versions of the plots versus budget (*_log_scale.png),
   - horizontal-interval plots that also show the upper bound estimated from the HF pilot,
   - horizontal-interval plots with the true gap shown as a black dashed line.
 
@@ -134,6 +135,37 @@ def half_width_ratio_label(hf_half_width, acv_half_width):
     return f"{hf / acv:.2f}× {MARGIN_RATIO_SUFFIX}"
 
 
+# ----------------------------------------------------------------------
+# Log-scale versions of the plots versus budget
+# ----------------------------------------------------------------------
+
+
+def save_log_scale_version(fig, ax, name, log_y=False):
+    """
+    Save a second copy of a plot versus budget, with a log-scale budget axis.
+
+    `log_y=True` also puts the y-axis on a log scale, for quantities that shrink or grow
+    like a power of the budget: they show up as straight lines. Call this after saving the
+    original plot, because it changes the figure.
+    """
+    budgets = np.unique(ax.lines[0].get_xdata())
+    # with one budget there is no trend to show
+    if len(budgets) < 2:
+        return
+
+    ax.set_xscale("log")
+    # label the budgets that were run, not powers of 10
+    ax.set_xticks(budgets, labels=[f"{b:g}" for b in budgets])
+    ax.set_xticks([], minor=True)
+    ax.set_xlabel(f"{ax.get_xlabel()} (log scale)")
+    if log_y:
+        # "mask" leaves out values that are 0 (e.g. no additional LF replications)
+        ax.set_yscale("log", nonpositive="mask")
+        ax.set_ylabel(f"{ax.get_ylabel()} (log scale)")
+
+    fig.savefig(output_dir / f"{name}_log_scale.png", dpi=200, bbox_inches="tight")
+
+
 # =============================================================================
 # Core line plots versus budget
 # =============================================================================
@@ -184,6 +216,7 @@ for n, sub in df.groupby("n"):
     fig.savefig(
         output_dir / f"coverage_vs_budget_n_{n}.png", dpi=200, bbox_inches="tight"
     )
+    save_log_scale_version(fig, ax, f"coverage_vs_budget_n_{n}")
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -228,6 +261,7 @@ for n, sub in df.groupby("n"):
     fig.savefig(
         output_dir / f"avg_ci_upper_vs_budget_n_{n}.png", dpi=200, bbox_inches="tight"
     )
+    save_log_scale_version(fig, ax, f"avg_ci_upper_vs_budget_n_{n}")
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -274,6 +308,7 @@ for n, sub in df.groupby("n"):
         dpi=200,
         bbox_inches="tight",
     )
+    save_log_scale_version(fig, ax, f"avg_point_estimate_vs_budget_n_{n}")
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -314,6 +349,7 @@ for n, sub in df.groupby("n"):
         dpi=200,
         bbox_inches="tight",
     )
+    save_log_scale_version(fig, ax, f"avg_margin_of_error_vs_budget_n_{n}", log_y=True)
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -347,6 +383,7 @@ for n, sub in df.groupby("n"):
         dpi=200,
         bbox_inches="tight",
     )
+    save_log_scale_version(fig, ax, f"prob_improvement_vs_budget_n_{n}")
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -381,6 +418,7 @@ for n, sub in df.groupby("n"):
         dpi=200,
         bbox_inches="tight",
     )
+    save_log_scale_version(fig, ax, f"relative_efficiency_vs_budget_n_{n}")
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -421,6 +459,7 @@ for n, sub in df.groupby("n"):
         dpi=200,
         bbox_inches="tight",
     )
+    save_log_scale_version(fig, ax, f"empirical_variance_point_vs_budget_n_{n}", log_y=True)
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -462,6 +501,7 @@ for n, sub in df.groupby("n"):
         dpi=200,
         bbox_inches="tight",
     )
+    save_log_scale_version(fig, ax, f"allocation_counts_vs_budget_n_{n}", log_y=True)
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -493,6 +533,7 @@ for n, sub in df.groupby("n"):
     fig.savefig(
         output_dir / f"correlation_vs_budget_n_{n}.png", dpi=200, bbox_inches="tight"
     )
+    save_log_scale_version(fig, ax, f"correlation_vs_budget_n_{n}")
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -517,6 +558,7 @@ for n, sub in df.groupby("n"):
     fig.savefig(
         output_dir / f"alpha_hat_vs_budget_n_{n}.png", dpi=200, bbox_inches="tight"
     )
+    save_log_scale_version(fig, ax, f"alpha_hat_vs_budget_n_{n}")
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -543,6 +585,7 @@ for n, sub in df.groupby("n"):
         dpi=200,
         bbox_inches="tight",
     )
+    save_log_scale_version(fig, ax, f"predicted_pyapprox_std_vs_budget_n_{n}", log_y=True)
     plt.close(fig)
 
     # -------------------------------------------------------------------------
@@ -591,6 +634,7 @@ for n, sub in df.groupby("n"):
         dpi=200,
         bbox_inches="tight",
     )
+    save_log_scale_version(fig, ax, f"elapsed_runtime_vs_budget_n_{n}", log_y=True)
     plt.close(fig)
 
 
