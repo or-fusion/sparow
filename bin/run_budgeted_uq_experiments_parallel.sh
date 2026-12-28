@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SLURM reads the #SBATCH lines below when this file is submitted with sbatch; bash ignores them.
 #SBATCH -J budgeted_uq
-#SBATCH -p mit_normal
-#SBATCH -t 02:30:00              # wall-time limit; raise it for more macro-reps or larger budgets
+#SBATCH -p ou_sloan_batch
+#SBATCH -t 08:00:00              # wall-time limit; raise it for more macro-reps or larger budgets (partition maximum: 1 day)
 #SBATCH --nodes=1
 #SBATCH --ntasks=1               # one Python process, which runs the worker pool
-#SBATCH --cpus-per-task=96       # one worker per core; 96 is the per-user cap on mit_normal
+#SBATCH --cpus-per-task=96       # one worker per core; keep 96, so every run gets the same node type (timings depend on it)
 #SBATCH --mem-per-cpu=2G         # one worker (Pyomo + solver) stays well under this
 #SBATCH -o logs/budgeted_uq_%j.out
 #SBATCH -e logs/budgeted_uq_%j.err
@@ -97,7 +97,7 @@ MRP_WITH_REPLACEMENT="true"
 
 # Number of macro-replications used to estimate empirical performance metrics
 # such as coverage, average upper bound, and realized improvement probability
-MACRO_REPLICATIONS=5
+MACRO_REPLICATIONS=100
 
 # First macro-replication id. Runs ids MACRO_REP_START .. MACRO_REP_START + MACRO_REPLICATIONS - 1,
 # so a later run with the next free id adds new, independent macro-replications.
@@ -106,15 +106,15 @@ MACRO_REP_START=0
 
 # List of replication batch sizes n to test. Each replication-level estimator
 # uses n iid sampled scenarios.
-N_VALUES="10,20"
+N_VALUES="10,15,20"
 
 # List of total wall-clock budgets to test. PyApprox uses these budgets to
 # recommend multifidelity allocations (m, M).
-BUDGET_VALUES="250,300"
+BUDGET_VALUES="400,800,1600"
 
 # Number of shared pilot samples used to estimate covariance/correlation and
 # model costs before allocating the budget. The pilot runs in parallel.
-N_PILOT=20
+N_PILOT=100
 
 # Folder with a saved pilot (pilot_n{n}.json) and true gap (true_gap.json) to reuse,
 # e.g. an earlier run's folder. Empty: compute them and save them in this run's folder.
