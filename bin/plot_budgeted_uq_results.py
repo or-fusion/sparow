@@ -10,6 +10,7 @@ creates a collection of plots:
   - probability of realized improvement,
   - allocation diagnostics,
   - correlation / alpha diagnostics,
+  - horizontal-interval plots that also show the upper bound estimated from the HF pilot,
   - horizontal-interval plots with the true gap shown as a black dashed line.
 
 Example Usage
@@ -19,6 +20,7 @@ python plot_budgeted_uq_results.py path/to/budgeted_uq_summary.csv
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -26,6 +28,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 
 from sparow.conf_intervals.plotting_helpers import (
     wrap_title,
@@ -1217,6 +1220,223 @@ for budget, sub in df.groupby("budget"):
         bbox_inches="tight",
     )
     plt.close(fig)
+
+
+# =============================================================================
+# Horizontal interval plots with the upper bound estimated from the HF pilot:
+# the avg_intervals plots above, plus one dashed line and shaded band
+# =============================================================================
+
+# The intervals estimate the expected SAA gap theta_f(n) = E[F_nk(xhat)], which is an upper
+# bound on the true gap. The HF pilot gaps are independent samples of F_nk(xhat).
+COLOR_PILOT_BOUND = "darkorange"
+
+# Mean of the HF pilot gaps for each n, and its standard error (std / sqrt(number of samples))
+pilot_bound_by_n = {}
+for n in df["n"].unique():
+    pilot_path = csv_path.parent / f"pilot_n{n}.json"
+    # missing for merged runs and reused pilots, whose pilot file is in another run's folder
+    if not pilot_path.exists():
+        print(f"No {pilot_path.name} next to the CSV: skipping the pilot upper bound plots for n={n}")
+        continue
+    with open(pilot_path) as f:
+        hf_pilot_gaps = json.load(f)["hf_gap"]
+    std_error = np.std(hf_pilot_gaps, ddof=1) / np.sqrt(len(hf_pilot_gaps))
+    pilot_bound_by_n[n] = (np.mean(hf_pilot_gaps), std_error)
+
+
+def plot_intervals_with_pilot_bound(
+    sub, *, hf_prefix, hf_color, hf_labels, show_margin_ratio, ytick_labels, ylabel, title, filename
+):
+    """
+    Draw one avg_intervals plot with the pilot upper bound added, and save it.
+
+    `sub` has one row per interval pair. `hf_prefix` picks the HF-only baseline's columns,
+    and `hf_labels` holds its two legend labels (interval, point estimate).
+    """
+    y_positions = np.arange(len(sub))
+    offset = 0.12
+    bound = np.array([pilot_bound_by_n[n][0] for n in sub["n"]])
+    std_error = np.array([pilot_bound_by_n[n][1] for n in sub["n"]])
+
+    x_left, x_right = compute_axis_limits_from_intervals(
+        sub,
+        acv_upper_col="avg_acv_ci_upper",
+        hf_upper_col=f"{hf_prefix}_ci_upper",
+        hf_point_col=f"{hf_prefix}_point_estimate",
+        acv_point_col="avg_acv_point_estimate",
+        true_gap=true_gap,
+    )
+    # widen the axis if needed, because the band can reach past the intervals
+    band_pad = 0.03 * (np.max(bound + std_error) - np.min(bound - std_error))
+    x_left = min(x_left, np.min(bound - std_error) - band_pad)
+    x_right = max(x_right, np.max(bound + std_error) + band_pad)
+
+    fig, ax = make_interval_figure(len(sub))
+    for y, (_, row) in zip(y_positions, sub.iterrows()):
+        for prefix, color, y_shift in (
+            (hf_prefix, hf_color, offset),
+            ("avg_acv", COLOR_ACV, -offset),
+        ):
+            draw_horizontal_interval(
+                ax,
+                y=y + y_shift,
+                ci_lower=0.0,
+                ci_upper=row[f"{prefix}_ci_upper"],
+                point_estimate=row[f"{prefix}_point_estimate"],
+                x_left=x_left,
+                line_color=color,
+            )
+
+    # each row gets its own bound, so the line steps where n changes from row to row
+    # and is straight when all rows share one n
+    y_bottom, y_top = ax.get_ylim()
+    row_edges = np.concatenate([[y_bottom], y_positions[:-1] + 0.5, [y_top]])
+    y_steps = np.column_stack([row_edges[:-1], row_edges[1:]]).ravel()
+    ax.fill_betweenx(
+        y_steps,
+        np.repeat(bound - std_error, 2),
+        np.repeat(bound + std_error, 2),
+        color=COLOR_PILOT_BOUND,
+        alpha=0.15,
+        lw=0,
+        zorder=0,  # behind the intervals
+    )
+    ax.plot(np.repeat(bound, 2), y_steps, color=COLOR_PILOT_BOUND, lw=1.5, linestyle="--", zorder=1)
+    ax.set_ylim(y_bottom, y_top)
+
+    legend_handles = [
+        Line2D([0], [0], color=hf_color, lw=2, label=hf_labels[0]),
+        Line2D([0], [0], marker="o", color=hf_color, lw=0, markersize=6, label=hf_labels[1]),
+        Line2D([0], [0], color=COLOR_ACV, lw=2, label="Multifidelity average confidence interval"),
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color=COLOR_ACV,
+            lw=0,
+            markersize=6,
+            label="Multifidelity average point estimate",
+        ),
+        Line2D(
+            [0],
+            [0],
+            color=COLOR_TRUE,
+            lw=1.5,
+            linestyle="--",
+            label=r"True optimality gap $\Delta_f(\hat{x})$",
+        ),
+        Line2D(
+            [0],
+            [0],
+            color=COLOR_PILOT_BOUND,
+            lw=1.5,
+            linestyle="--",
+            label=r"Estimated upper bound $\theta_f(n)$ on the true optimality gap (mean of the HF pilot samples)",
+        ),
+        Patch(
+            color=COLOR_PILOT_BOUND,
+            alpha=0.15,
+            lw=0,
+            label=r"$\pm 1$ standard error of the HF pilot mean",
+        ),
+    ]
+
+    # same margin-of-error labels as in the same-budget plots above
+    if show_margin_ratio and {ACV_HALF_WIDTH_COL, HF_BUDGET_HALF_WIDTH_COL}.issubset(sub.columns):
+        annotated_any = False
+        for y, (_, row) in zip(y_positions, sub.iterrows()):
+            label = half_width_ratio_label(row[HF_BUDGET_HALF_WIDTH_COL], row[ACV_HALF_WIDTH_COL])
+            if label is None:
+                continue
+            ax.annotate(
+                label,
+                xy=(row["avg_acv_ci_upper"], y - offset),
+                xytext=(8, 0),
+                textcoords="offset points",
+                ha="left",
+                va="center",
+                fontsize=10,
+                color=COLOR_ACV,
+                annotation_clip=False,
+            )
+            annotated_any = True
+        if annotated_any:
+            legend_handles.append(
+                Line2D([0], [0], color=COLOR_ACV, lw=0, label=HALF_WIDTH_RATIO_LEGEND_LABEL)
+            )
+
+    finalize_interval_plot(
+        fig,
+        ax,
+        true_gap=true_gap,
+        x_left=x_left,
+        x_right=x_right,
+        y_positions=y_positions,
+        ytick_labels=ytick_labels,
+        xlabel=r"Average point estimate / average upper confidence bound",
+        ylabel=ylabel,
+        title=title,
+        legend_handles=legend_handles,
+    )
+    fig.savefig(output_dir / filename, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
+# The HF-only baseline each plot compares against, with the same labels as above
+same_budget_baseline = dict(
+    hf_prefix="avg_hf_budget",
+    hf_color=COLOR_HF_BUDGET,
+    hf_labels=(
+        "HF-only same-total-budget average confidence interval",
+        "HF-only same-total-budget average point estimate",
+    ),
+    show_margin_ratio=True,
+)
+paired_baseline = dict(
+    hf_prefix="avg_hf_paired_only",
+    hf_color=COLOR_HF_PAIRED,
+    hf_labels=(
+        r"HF-only average confidence interval using the same paired count $m$",
+        r"HF-only average point estimate using the same paired count $m$",
+    ),
+    show_margin_ratio=False,
+)
+
+# For fixed n, vary budget on y-axis
+for n, sub in df.groupby("n"):
+    if n not in pilot_bound_by_n:
+        continue
+    sub = sub.sort_values("budget")
+    R = int(sub["R"].iloc[0])
+    for baseline, comparison, name in (
+        (same_budget_baseline, "Same-total-budget", "same_budget"),
+        (paired_baseline, "Paired-count", "paired"),
+    ):
+        plot_intervals_with_pilot_bound(
+            sub,
+            **baseline,
+            ytick_labels=[rf"budget={b:g}" for b in sub["budget"]],
+            ylabel=r"Total budget",
+            title=rf"{comparison} comparison of average one-sided confidence intervals for fixed $n={n}$ ($R={R}$ macro-replications)",
+            filename=f"avg_intervals_with_pilot_bound_{name}_compare_fixed_n_{n}.png",
+        )
+
+# For fixed budget, vary n on y-axis
+for budget, sub in df.groupby("budget"):
+    # every row needs its own n's pilot
+    if not set(sub["n"]) <= set(pilot_bound_by_n):
+        continue
+    sub = sub.sort_values("n")
+    R = int(sub["R"].iloc[0])
+    plot_intervals_with_pilot_bound(
+        sub,
+        **same_budget_baseline,
+        ytick_labels=[rf"$n={int(n)}$" for n in sub["n"]],
+        ylabel=r"Replication batch size",
+        title=rf"Same-total-budget comparison of average one-sided confidence intervals for fixed budget={budget} ($R={R}$ macro-replications)",
+        filename=f"avg_intervals_with_pilot_bound_same_budget_compare_fixed_budget_{budget}.png",
+    )
 
 
 print(f"Wrote plots to: {output_dir}")
